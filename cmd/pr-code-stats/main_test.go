@@ -363,6 +363,18 @@ func TestPRNumberFallsBackToRef(t *testing.T) {
 	}
 }
 
+func TestPRNumberInputOverridesEventAndRef(t *testing.T) {
+	e := env{"INPUT_PR-NUMBER": "941", "GITHUB_REF": "refs/pull/12/merge"}.get
+	if got := prNumber(e); got != 941 {
+		t.Errorf("pr-number input -> %d, want 941", got)
+	}
+	for _, v := range []string{"", "0", "-1", "x"} {
+		if got := prNumber(env{"INPUT_PR-NUMBER": v, "GITHUB_REF": "refs/pull/12/merge"}.get); got != 12 {
+			t.Errorf("pr-number %q -> %d, want fallback 12", v, got)
+		}
+	}
+}
+
 // action.yml is the public API: it must declare exactly the inputs the code reads and the
 // outputs it writes.
 func TestActionYMLMatchesCode(t *testing.T) {

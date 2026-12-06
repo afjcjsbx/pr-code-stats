@@ -6,6 +6,9 @@ branding:
   color: blue
 
 inputs:
+  pr-number:
+    description: 'Pull request number to comment on. Overrides the number derived from the event payload or GITHUB_REF; set this for workflow_dispatch runs.'
+    required: false
   github-token:
     description: Token used to create or update the report comment. Required when `comment` is true.
     required: false

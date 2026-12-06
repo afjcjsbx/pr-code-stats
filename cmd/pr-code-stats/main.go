@@ -235,8 +235,11 @@ func projectURL(getenv func(string) string) string {
 	return strings.TrimRight(server, "/") + "/" + repo
 }
 
-// prNumber reads the PR number from the event payload, falling back to refs/pull/N/merge.
+// prNumber reads the PR number from the pr-number input, the event payload, or refs/pull/N/merge.
 func prNumber(getenv func(string) string) int {
+	if v, err := strconv.Atoi(input(getenv, "pr-number")); err == nil && v > 0 {
+		return v
+	}
 	if p := getenv("GITHUB_EVENT_PATH"); p != "" {
 		if f, err := os.Open(p); err == nil { // #nosec G304 -- GITHUB_EVENT_PATH is set by the runner
 			defer f.Close()
