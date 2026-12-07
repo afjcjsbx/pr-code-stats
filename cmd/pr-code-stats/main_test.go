@@ -67,10 +67,13 @@ func (r *gitRepo) commit(files map[string]string) string {
 }
 
 type fakeAPI struct {
-	mu       sync.Mutex
-	comments []map[string]any
-	postCode int // when non-zero, POST answers with this status
-	requests int
+	mu             sync.Mutex
+	comments       []map[string]any
+	labels         map[string]bool // label definitions present in the repository
+	issue          map[string]bool // labels currently on PR 9
+	postCode       int             // when non-zero, comment POST answers with this status
+	labelWriteCode int             // when non-zero, label creation and assignment answer with this status
+	requests       int
 }
 
 const apiToken = "ghs_TOPSECRET"
@@ -83,7 +86,23 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"message":"Bad credentials"}`, 401)
 		return
 	}
-	const list = "/repos/acme/widgets/issues/9/comments"
+	if f.labels == nil {
+		f.labels = map[string]bool{}
+	}
+	if f.issue == nil {
+		f.issue = map[string]bool{}
+	}
+	const repoBase = "/repos/acme/widgets"
+	const list = repoBase + "/issues/9/comments"
+	const issueLabels = repoBase + "/issues/9/labels"
+	const labelDefs = repoBase + "/labels"
+	issueList := func() []map[string]any {
+		out := []map[string]any{}
+		for name := range f.issue {
+			out = append(out, map[string]any{"name": name})
+		}
+		return out
+	}
 	switch {
 	case r.Method == "GET" && r.URL.Path == list:
 		json.NewEncoder(w).Encode(f.comments)
@@ -106,6 +125,48 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&in)
 		f.comments[0]["body"] = in.Body
 		json.NewEncoder(w).Encode(f.comments[0])
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, labelDefs+"/"):
+		name := strings.TrimPrefix(r.URL.Path, labelDefs+"/")
+		if !f.labels[name] {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"name": name})
+	case r.Method == "POST" && r.URL.Path == labelDefs:
+		if f.labelWriteCode != 0 {
+			w.WriteHeader(f.labelWriteCode)
+			fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+			return
+		}
+		var in struct{ Name string }
+		json.NewDecoder(r.Body).Decode(&in)
+		f.labels[in.Name] = true
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]string{"name": in.Name})
+	case r.Method == "GET" && r.URL.Path == issueLabels:
+		json.NewEncoder(w).Encode(issueList())
+	case r.Method == "POST" && r.URL.Path == issueLabels:
+		if f.labelWriteCode != 0 {
+			w.WriteHeader(f.labelWriteCode)
+			fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+			return
+		}
+		var in struct {
+			Labels []string `json:"labels"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		for _, name := range in.Labels {
+			f.issue[name] = true
+		}
+		json.NewEncoder(w).Encode(issueList())
+	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, issueLabels+"/"):
+		if f.labelWriteCode != 0 {
+			w.WriteHeader(f.labelWriteCode)
+			fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+			return
+		}
+		delete(f.issue, strings.TrimPrefix(r.URL.Path, issueLabels+"/"))
+		json.NewEncoder(w).Encode(issueList())
 	default:
 		http.NotFound(w, r)
 	}
@@ -184,11 +245,15 @@ func TestRunCreatesThenUpdatesOneComment(t *testing.T) {
 	want := map[string]string{
 		"added": "4", "removed": "0", "net": "4", "files-changed": "2",
 		"comment-url": "https://github.test/c/1", "comment-status": "created",
+		"size-label": "size/micro", "size-label-status": "applied",
 	}
 	for k, v := range want {
 		if first.outputs[k] != v {
 			t.Errorf("output %s = %q, want %q", k, first.outputs[k], v)
 		}
+	}
+	if !api.issue["size/micro"] || !api.labels["size/micro"] {
+		t.Errorf("size label not created/applied: defined=%v issue=%v", api.labels, api.issue)
 	}
 	body := api.comments[0]["body"].(string)
 	if !strings.HasPrefix(body, report.Marker) || !strings.Contains(body, "Pull Request #9") ||
@@ -203,6 +268,80 @@ func TestRunCreatesThenUpdatesOneComment(t *testing.T) {
 	if second.code != 0 || second.outputs["comment-status"] != "updated" || len(api.comments) != 1 {
 		t.Errorf("second run: exit=%d status=%q comments=%d", second.code, second.outputs["comment-status"], len(api.comments))
 	}
+	if second.outputs["size-label-status"] != "applied" {
+		t.Errorf("second run label status = %q", second.outputs["size-label-status"])
+	}
+}
+
+func TestRunReplacesStaleSizeLabel(t *testing.T) {
+	r := newGitRepo(t)
+	base := r.commit(map[string]string{"a.go": "package a\n"})
+	head := r.commit(map[string]string{"a.go": "package a\n" + strings.Repeat("var x = 1\n", 210)})
+	api := &fakeAPI{issue: map[string]bool{"size/micro": true, "bug": true}}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+
+	res := execute(t, r, prEnv(t, base, head, srv.URL))
+	if res.code != 0 || res.outputs["size-label"] != "size/medium" || res.outputs["size-label-status"] != "applied" {
+		t.Fatalf("exit=%d outputs=%v\n%s", res.code, res.outputs, res.log)
+	}
+	if api.issue["size/micro"] {
+		t.Error("stale size/micro label was not removed")
+	}
+	if !api.issue["size/medium"] || !api.issue["bug"] {
+		t.Errorf("expected size/medium and the unrelated label, got %v", api.issue)
+	}
+}
+
+func TestRunSizeLabelsWithoutComment(t *testing.T) {
+	repo, base, head := twoCommits(t)
+	api := &fakeAPI{}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+
+	e := prEnv(t, base, head, srv.URL)
+	e["INPUT_COMMENT"] = "false"
+	res := execute(t, repo, e)
+	if res.code != 0 || res.outputs["comment-status"] != "disabled" ||
+		res.outputs["size-label"] != "size/micro" || res.outputs["size-label-status"] != "applied" {
+		t.Fatalf("exit=%d outputs=%v\n%s", res.code, res.outputs, res.log)
+	}
+	if len(api.comments) != 0 || !api.issue["size/micro"] {
+		t.Errorf("comments=%d issue labels=%v", len(api.comments), api.issue)
+	}
+}
+
+func TestRunSizeLabelsDisabled(t *testing.T) {
+	repo, base, head := twoCommits(t)
+	api := &fakeAPI{}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+
+	e := prEnv(t, base, head, srv.URL)
+	e["INPUT_SIZE-LABELS"] = "false"
+	res := execute(t, repo, e)
+	if res.code != 0 || res.outputs["comment-status"] != "created" ||
+		res.outputs["size-label"] != "size/micro" || res.outputs["size-label-status"] != "disabled" {
+		t.Fatalf("exit=%d outputs=%v\n%s", res.code, res.outputs, res.log)
+	}
+	if len(api.issue) != 0 || len(api.labels) != 0 {
+		t.Errorf("labels touched although size-labels is false: defined=%v issue=%v", api.labels, api.issue)
+	}
+}
+
+func TestRunSizeLabelFailureDoesNotFailTheRun(t *testing.T) {
+	repo, base, head := twoCommits(t)
+	api := &fakeAPI{labelWriteCode: 403}
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+
+	res := execute(t, repo, prEnv(t, base, head, srv.URL))
+	if res.code != 0 || res.outputs["comment-status"] != "created" || res.outputs["size-label-status"] != "skipped" {
+		t.Fatalf("exit=%d outputs=%v\n%s", res.code, res.outputs, res.log)
+	}
+	if !strings.Contains(res.log, "issues: write") {
+		t.Errorf("expected a permissions warning:\n%s", res.log)
+	}
 }
 
 func TestRunCommentDisabledNeedsNoToken(t *testing.T) {
@@ -215,7 +354,8 @@ func TestRunCommentDisabledNeedsNoToken(t *testing.T) {
 	e["INPUT_COMMENT"], e["INPUT_GITHUB-TOKEN"], e["INPUT_WRITE-STEP-SUMMARY"] = "false", "", "false"
 	delete(e, "GITHUB_EVENT_PATH") // not even a PR context
 	res := execute(t, repo, e)
-	if res.code != 0 || res.outputs["comment-status"] != "disabled" || res.outputs["comment-url"] != "" || res.outputs["added"] != "4" {
+	if res.code != 0 || res.outputs["comment-status"] != "disabled" || res.outputs["comment-url"] != "" ||
+		res.outputs["added"] != "4" || res.outputs["size-label-status"] != "skipped" {
 		t.Errorf("exit=%d outputs=%v\n%s", res.code, res.outputs, res.log)
 	}
 	if api.requests != 0 {
@@ -228,7 +368,7 @@ func TestRunCommentDisabledNeedsNoToken(t *testing.T) {
 
 func TestRunForkTokenIsReadOnly(t *testing.T) {
 	repo, base, head := twoCommits(t)
-	api := &fakeAPI{postCode: 403}
+	api := &fakeAPI{postCode: 403, labelWriteCode: 403}
 	srv := httptest.NewServer(api)
 	defer srv.Close()
 
@@ -236,7 +376,7 @@ func TestRunForkTokenIsReadOnly(t *testing.T) {
 	if res.code != 0 {
 		t.Fatalf("a read-only token must not fail the run by default (exit %d)\n%s", res.code, res.log)
 	}
-	if res.outputs["comment-status"] != "skipped" || res.outputs["added"] != "4" {
+	if res.outputs["comment-status"] != "skipped" || res.outputs["size-label-status"] != "skipped" || res.outputs["added"] != "4" {
 		t.Errorf("outputs = %v", res.outputs)
 	}
 	if !strings.Contains(res.log, "::warning::") || !strings.Contains(res.log, "forks") {
@@ -279,6 +419,7 @@ func TestRunValidatesInputsBeforeWork(t *testing.T) {
 		{"token required when commenting", func(e env) { e["INPUT_GITHUB-TOKEN"] = "" }, []string{`"github-token" is required`}},
 		{"not a pull request", func(e env) { delete(e, "GITHUB_EVENT_PATH") }, []string{"not for a pull request"}},
 		{"bad boolean", func(e env) { e["INPUT_COMMENT"] = "yes" }, []string{`"comment" must be true or false`}},
+		{"bad size-labels boolean", func(e env) { e["INPUT_SIZE-LABELS"] = "yes" }, []string{`"size-labels" must be true or false`}},
 		{"config outside repo", func(e env) { e["INPUT_CONFIG"] = "../../etc/passwd" }, []string{`"config" must be a path inside the repository`}},
 	}
 	for _, tc := range cases {
@@ -423,7 +564,7 @@ func TestActionYMLMatchesCode(t *testing.T) {
 	if !equalSets(read, declared) {
 		t.Errorf("inputs read by code %v != declared in action.yml %v", keys(read), keys(declared))
 	}
-	for name, def := range map[string]string{"comment": "true", "config": ".github/pr-code-stats.yml", "fail-on-comment-error": "false", "write-step-summary": "true"} {
+	for name, def := range map[string]string{"comment": "true", "config": ".github/pr-code-stats.yml", "fail-on-comment-error": "false", "size-labels": "true", "write-step-summary": "true"} {
 		if got := a.Inputs[name].Default; got == nil || *got != def {
 			t.Errorf("input %s default = %v, want %q", name, got, def)
 		}

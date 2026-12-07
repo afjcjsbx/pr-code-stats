@@ -26,12 +26,20 @@ type Comment struct {
 
 const perPage = 100
 
-func issuesPath(repo string) (string, error) {
+func repoPath(repo string) (string, error) {
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 		return "", fmt.Errorf("repository %q is not in owner/name form", repo)
 	}
-	return fmt.Sprintf("/repos/%s/%s/issues", url.PathEscape(owner), url.PathEscape(name)), nil
+	return fmt.Sprintf("/repos/%s/%s", url.PathEscape(owner), url.PathEscape(name)), nil
+}
+
+func issuesPath(repo string) (string, error) {
+	base, err := repoPath(repo)
+	if err != nil {
+		return "", err
+	}
+	return base + "/issues", nil
 }
 
 // maxPages stops a runaway listing: 1000 pages are 100,000 comments.

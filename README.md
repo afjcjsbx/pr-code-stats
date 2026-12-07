@@ -3,6 +3,7 @@
 A GitHub Action that comments on every pull request how many lines it adds and removes, split into
 **production code**, **tests**, **comments** and **other** — for any language [Chroma](https://github.com/alecthomas/chroma) can lex.
 It is a single comment per PR: pushing new commits updates it instead of adding another.
+It also labels the PR with its size (`size/micro` … `size/huge`), updating the label when the PR grows or shrinks.
 
 ```text
 ## 📊 PR Code Statistics
@@ -33,6 +34,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  issues: write # create and assign PR size labels
 
 concurrency:
   group: pr-code-stats-${{ github.event.pull_request.number }}
@@ -71,10 +73,12 @@ For maximum supply-chain safety pin a full commit SHA instead of the moving majo
 
 | Input | Required | Default | Description |
 |---|---|---|---|
-| `github-token` | if `comment: true` | – | Token used to create/update the comment. `${{ secrets.GITHUB_TOKEN }}` is enough. |
+| `github-token` | if `comment: true` | – | Token used to create/update the comment and to write the size label. `${{ secrets.GITHUB_TOKEN }}` is enough. |
 | `base-sha` | yes | – | `${{ github.event.pull_request.base.sha }}` |
 | `head-sha` | yes | – | `${{ github.event.pull_request.head.sha }}` |
-| `comment` | no | `true` | `false` computes the statistics without commenting (no token needed). |
+| `pr-number` | no | PR from the event | PR number to comment on and label; useful for `workflow_dispatch`. |
+| `comment` | no | `true` | `false` computes the statistics without commenting. |
+| `size-labels` | no | `true` | Apply the `size/*` label. `false` skips it; missing labels are created automatically. |
 | `config` | no | `.github/pr-code-stats.yml` | Configuration file path, read from the **base** commit. |
 | `fail-on-comment-error` | no | `false` | Fail the step if the comment cannot be written. |
 | `write-step-summary` | no | `true` | Also write the report to the workflow run summary. |
@@ -91,6 +95,8 @@ SHAs must be full lowercase hex (40 or 64 characters); branch names and abbrevia
 | `files-changed` | Changed files included in the report (excluded files are not counted) |
 | `comment-url` | URL of the created/updated comment, empty if none |
 | `comment-status` | `created`, `updated`, `skipped` or `disabled` |
+| `size-label` | Size label computed from the changed lines: `size/micro`, `size/small`, `size/medium`, `size/large` or `size/huge` |
+| `size-label-status` | `applied`, `skipped` or `disabled` |
 
 ## Permissions
 
@@ -98,16 +104,39 @@ SHAs must be full lowercase hex (40 or 64 characters); branch names and abbrevia
 permissions:
   contents: read
   pull-requests: write
+  issues: write
 ```
 
-`pull-requests: write` is only needed to write the comment; `issues: write` works too. No write access to contents is ever needed.
+`pull-requests: write` is needed to write the comment; `issues: write` is needed to create missing size labels and assign them
+(GitHub accepts `pull-requests: write` for assigning an existing label, but creating one requires issue write access).
+No write access to contents is ever needed. Set `size-labels: false` if you prefer to grant only `pull-requests: write`.
+
+### PR size labels
+
+The action applies exactly one label, chosen from the **changed lines** (additions + removals, the same total as the comment):
+
+| Label | Changed lines |
+|---|---|
+| `size/micro` | 1–10 |
+| `size/small` | 11–200 |
+| `size/medium` | 201–600 |
+| `size/large` | 601–1000 |
+| `size/huge` | more than 1000 |
+
+A PR with zero counted lines (for example a binary-only change) is `size/micro`. File counts are not used to choose the label.
+
+Missing labels are created automatically with a color and a description. When the size changes, the previous `size/*` label
+is removed (matching is case-insensitive); labels outside this set are left untouched, including human-added labels.
+If the token cannot write labels (read-only fork token, missing `issues: write`, missing token), the run
+still succeeds: `size-label-status` is `skipped` and a warning explains why. Labels are only written for a pull request;
+for a manual run without a PR number the status is `skipped`.
 
 ### Pull requests from forks
 
 With the `pull_request` event GitHub gives fork PRs a read-only `GITHUB_TOKEN`. The action still analyses the PR,
-fills the outputs and the step summary, then logs a warning and sets `comment-status: skipped` — the job stays green unless you set
+fills the outputs and the step summary, then logs a warning and sets `comment-status: skipped` (and `size-label-status: skipped`) — the job stays green unless you set
 `fail-on-comment-error: true`. The example workflow deliberately does **not** use `pull_request_target`;
-publishing comments on fork PRs would need a separate security design and is not supported.
+publishing comments or labels on fork PRs would need a separate security design and is not supported.
 
 ## What is counted
 
@@ -126,6 +155,7 @@ Every changed line lands in exactly one category, first match wins:
 
 `Total = Production + Tests + Comments + Other` for both added and removed, always. Binary files count in *Files changed* but add no lines.
 Renames use the old path/content for removed lines and the new path/content for added lines; a pure rename is one changed file and zero lines.
+The `size/*` label uses the same total: additions plus removals, excluded files not counted.
 
 A file under `tests/` that is documentation or data (say `tests/fixtures/a.json`) is **Other**: test paths only decide
 between *Tests* and *Production code* for source files.
@@ -197,10 +227,10 @@ go test -tags integration -count=1 ./itest/        # needs Docker; builds the im
 go build ./cmd/pr-code-stats
 ```
 
-Run it locally on a clone (no comment):
+Run it locally on a clone (no comment, no label):
 
 ```sh
-env 'INPUT_BASE-SHA=<sha>' 'INPUT_HEAD-SHA=<sha>' INPUT_COMMENT=false GITHUB_WORKSPACE=$PWD pr-code-stats
+env 'INPUT_BASE-SHA=<sha>' 'INPUT_HEAD-SHA=<sha>' INPUT_COMMENT=false INPUT_SIZE-LABELS=false GITHUB_WORKSPACE=$PWD pr-code-stats
 ```
 
 | Package | Role |
@@ -208,7 +238,8 @@ env 'INPUT_BASE-SHA=<sha>' 'INPUT_HEAD-SHA=<sha>' INPUT_COMMENT=false GITHUB_WOR
 | `cmd/pr-code-stats` | reads inputs, validates context, orchestrates, writes outputs |
 | `internal/analyzer` | git diff parsing, Chroma classification in a killable worker process, caching, aggregation |
 | `internal/config` | YAML config and globs |
-| `internal/github` | REST client: list, create, update the comment |
+| `internal/github` | REST client: list, create, update the comment and the size label |
+| `internal/prsize` | size classes and their `size/*` labels |
 | `internal/report` | Markdown |
 
 ## Versioning and releases

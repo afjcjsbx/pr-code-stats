@@ -97,6 +97,8 @@ const token = "ghs_ITEST_SECRET"
 type fakeAPI struct {
 	mu       sync.Mutex
 	comments []map[string]any
+	labels   map[string]bool
+	issue    map[string]bool
 	postCode int
 }
 
@@ -107,15 +109,37 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"message":"Bad credentials"}`, 401)
 		return
 	}
-	const list = "/repos/acme/widgets/issues/9/comments"
+	if f.labels == nil {
+		f.labels = map[string]bool{}
+	}
+	if f.issue == nil {
+		f.issue = map[string]bool{}
+	}
+	const repoBase = "/repos/acme/widgets"
+	const comments = repoBase + "/issues/9/comments"
+	const issueLabels = repoBase + "/issues/9/labels"
+	const labelDefs = repoBase + "/labels"
+	refuseWrite := func() bool {
+		if f.postCode == 0 {
+			return false
+		}
+		w.WriteHeader(f.postCode)
+		fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+		return true
+	}
+	issueList := func() []map[string]any {
+		out := []map[string]any{}
+		for name := range f.issue {
+			out = append(out, map[string]any{"name": name})
+		}
+		return out
+	}
 	var in struct{ Body string }
 	switch {
-	case r.Method == "GET" && r.URL.Path == list:
+	case r.Method == "GET" && r.URL.Path == comments:
 		json.NewEncoder(w).Encode(append([]map[string]any{}, f.comments...))
-	case r.Method == "POST" && r.URL.Path == list:
-		if f.postCode != 0 {
-			w.WriteHeader(f.postCode)
-			fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+	case r.Method == "POST" && r.URL.Path == comments:
+		if refuseWrite() {
 			return
 		}
 		json.NewDecoder(r.Body).Decode(&in)
@@ -129,6 +153,42 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&in)
 		f.comments[0]["body"] = in.Body
 		json.NewEncoder(w).Encode(f.comments[0])
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, labelDefs+"/"):
+		name := strings.TrimPrefix(r.URL.Path, labelDefs+"/")
+		if !f.labels[name] {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"name": name})
+	case r.Method == "POST" && r.URL.Path == labelDefs:
+		if refuseWrite() {
+			return
+		}
+		var label struct{ Name string }
+		json.NewDecoder(r.Body).Decode(&label)
+		f.labels[label.Name] = true
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]string{"name": label.Name})
+	case r.Method == "GET" && r.URL.Path == issueLabels:
+		json.NewEncoder(w).Encode(issueList())
+	case r.Method == "POST" && r.URL.Path == issueLabels:
+		if refuseWrite() {
+			return
+		}
+		var label struct {
+			Labels []string `json:"labels"`
+		}
+		json.NewDecoder(r.Body).Decode(&label)
+		for _, name := range label.Labels {
+			f.issue[name] = true
+		}
+		json.NewEncoder(w).Encode(issueList())
+	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, issueLabels+"/"):
+		if refuseWrite() {
+			return
+		}
+		delete(f.issue, strings.TrimPrefix(r.URL.Path, issueLabels+"/"))
+		json.NewEncoder(w).Encode(issueList())
 	default:
 		http.NotFound(w, r)
 	}
@@ -212,6 +272,7 @@ func inputs(base, head, apiURL string) map[string]string {
 		"INPUT_GITHUB-TOKEN": token, "INPUT_BASE-SHA": base, "INPUT_HEAD-SHA": head,
 		"INPUT_COMMENT": "true", "INPUT_CONFIG": ".github/pr-code-stats.yml",
 		"INPUT_FAIL-ON-COMMENT-ERROR": "false", "INPUT_WRITE-STEP-SUMMARY": "true",
+		"INPUT_SIZE-LABELS":        "true",
 		"GITHUB_API_URL":           apiURL,
 		"PR_CODE_STATS_ALLOW_HTTP": "1", // the fake API is plain http on host.docker.internal
 	}
@@ -229,11 +290,15 @@ func TestImageCreatesThenUpdatesComment(t *testing.T) {
 		t.Fatalf("exit %d\n%s", first.exit, first.log)
 	}
 	want := map[string]string{"added": "5", "removed": "0", "net": "5", "files-changed": "3",
-		"comment-url": "https://github.test/c/1", "comment-status": "created"}
+		"comment-url": "https://github.test/c/1", "comment-status": "created",
+		"size-label": "size/micro", "size-label-status": "applied"}
 	for k, v := range want {
 		if first.outputs[k] != v {
 			t.Errorf("output %s = %q, want %q", k, first.outputs[k], v)
 		}
+	}
+	if !api.issue["size/micro"] || !api.labels["size/micro"] {
+		t.Errorf("size label not created/applied: defined=%v issue=%v", api.labels, api.issue)
 	}
 	body, _ := api.comments[0]["body"].(string)
 	for _, s := range []string{"<!-- pr-code-stats:report:v1 -->", "Pull Request #9", "| 💬 Comments | 1 | 0 |", "| 📄 Other | 1 | 0 |", "https://github.com/acme/pr-code-stats"} {
@@ -246,8 +311,8 @@ func TestImageCreatesThenUpdatesComment(t *testing.T) {
 	}
 
 	second := runAction(t, dir, inputs(base, head, url))
-	if second.exit != 0 || second.outputs["comment-status"] != "updated" || len(api.comments) != 1 {
-		t.Errorf("second run: exit=%d status=%q comments=%d\n%s", second.exit, second.outputs["comment-status"], len(api.comments), second.log)
+	if second.exit != 0 || second.outputs["comment-status"] != "updated" || second.outputs["size-label-status"] != "applied" || len(api.comments) != 1 {
+		t.Errorf("second run: exit=%d status=%q label=%q comments=%d\n%s", second.exit, second.outputs["comment-status"], second.outputs["size-label-status"], len(api.comments), second.log)
 	}
 }
 
@@ -256,7 +321,7 @@ func TestImageForkTokenReadOnly(t *testing.T) {
 	url := startAPI(t, &fakeAPI{postCode: 403})
 
 	res := runAction(t, dir, inputs(base, head, url))
-	if res.exit != 0 || res.outputs["comment-status"] != "skipped" || res.outputs["added"] != "5" {
+	if res.exit != 0 || res.outputs["comment-status"] != "skipped" || res.outputs["size-label-status"] != "skipped" || res.outputs["added"] != "5" {
 		t.Errorf("exit=%d outputs=%v\n%s", res.exit, res.outputs, res.log)
 	}
 	if !strings.Contains(res.log, "::warning::") || !strings.Contains(res.log, "forks") {
