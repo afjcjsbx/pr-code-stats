@@ -1,5 +1,5 @@
 name: PR Code Stats
-description: Comments on a pull request how many lines were added and removed, split into production code, tests, comments and other.
+description: Comments on a pull request how many lines were added and removed, split into production code, tests, comments and other, and applies a label for the PR size.
 author: afjcjsbx
 branding:
   icon: bar-chart-2
@@ -7,10 +7,10 @@ branding:
 
 inputs:
   pr-number:
-    description: 'Pull request number to comment on. Overrides the number derived from the event payload or GITHUB_REF; set this for workflow_dispatch runs.'
+    description: 'Pull request number to comment on and label. Overrides the number derived from the event payload or GITHUB_REF; set this for workflow_dispatch runs.'
     required: false
   github-token:
-    description: Token used to create or update the report comment. Required when `comment` is true.
+    description: Token used to create or update the report comment and to write the size label. Required when `comment` is true.
     required: false
   base-sha:
     description: SHA of the base commit of the pull request (github.event.pull_request.base.sha).
@@ -20,6 +20,10 @@ inputs:
     required: true
   comment:
     description: Set to `false` to compute the statistics without publishing a comment.
+    required: false
+    default: 'true'
+  size-labels:
+    description: Set to `false` to skip applying the `size/*` label to the pull request. Missing labels are created automatically.
     required: false
     default: 'true'
   config:
@@ -48,6 +52,10 @@ outputs:
     description: URL of the created or updated comment, if any.
   comment-status:
     description: "`created`, `updated`, `skipped` (publishing failed or was not permitted) or `disabled`."
+  size-label:
+    description: Size label computed from the changed lines (`size/micro`, `size/small`, `size/medium`, `size/large` or `size/huge`).
+  size-label-status:
+    description: "`applied`, `skipped` (labelling failed or was not permitted) or `disabled`."
 
 runs:
   using: docker

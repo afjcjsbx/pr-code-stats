@@ -17,6 +17,7 @@ import (
 	"github.com/afjcjsbx/pr-code-stats/internal/analyzer"
 	"github.com/afjcjsbx/pr-code-stats/internal/config"
 	"github.com/afjcjsbx/pr-code-stats/internal/github"
+	"github.com/afjcjsbx/pr-code-stats/internal/prsize"
 	"github.com/afjcjsbx/pr-code-stats/internal/report"
 )
 
@@ -28,6 +29,7 @@ const (
 )
 
 const (
+	statusApplied  = "applied"
 	statusSkipped  = "skipped"
 	statusDisabled = "disabled"
 )
@@ -43,8 +45,8 @@ func main() {
 }
 
 type inputs struct {
-	token, baseSHA, headSHA, configPath  string
-	comment, failOnCommentError, summary bool
+	token, baseSHA, headSHA, configPath              string
+	comment, failOnCommentError, summary, sizeLabels bool
 
 	repo, apiURL, projectURL string
 	allowHTTP                bool
@@ -91,6 +93,9 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	md := report.Markdown(report.Data{PRNumber: in.pr, Result: res, ProjectURL: in.projectURL})
 	fmt.Fprintln(out, md)
 
+	tot := res.Stats.Total()
+	size := prsize.Classify(tot.Added + tot.Removed)
+
 	exit := exitOK
 	status, commentURL := statusDisabled, ""
 	if in.comment {
@@ -106,7 +111,15 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		}
 	}
 
-	tot := res.Stats.Total()
+	labelStatus := statusDisabled
+	if in.sizeLabels {
+		var lerr error
+		labelStatus, lerr = applySizeLabel(ctx, in, size, out)
+		if lerr != nil {
+			annotate(out, "warning", lerr.Error())
+		}
+	}
+
 	outputs := [][2]string{
 		{"added", strconv.Itoa(tot.Added)},
 		{"removed", strconv.Itoa(tot.Removed)},
@@ -114,6 +127,8 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		{"files-changed", strconv.Itoa(res.FilesChanged)},
 		{"comment-url", commentURL},
 		{"comment-status", status},
+		{"size-label", size.Label},
+		{"size-label-status", labelStatus},
 	}
 	if err := writeOutputs(getenv("GITHUB_OUTPUT"), outputs); err != nil {
 		annotate(out, "error", "writing outputs: "+err.Error())
@@ -144,6 +159,35 @@ func publish(ctx context.Context, in *inputs, md string, out io.Writer) (status,
 			"otherwise grant `pull-requests: write` to the job", err)
 	}
 	return statusSkipped, "", fmt.Errorf("comment skipped: %w", err)
+}
+
+// applySizeLabel adds the computed size label and removes any stale size label. Labelling is
+// a convenience: a failure never loses the analysis, it only changes the reported status.
+func applySizeLabel(ctx context.Context, in *inputs, size prsize.Size, out io.Writer) (string, error) {
+	if in.pr == 0 {
+		return statusSkipped, errors.New("size label skipped: this run is not for a pull request (no PR number in the event); run on pull_request or set size-labels: false")
+	}
+	if in.client == nil {
+		return statusSkipped, errors.New("size label skipped: a GitHub token and API URL are required to write labels; set them or set size-labels: false")
+	}
+	notes, err := in.client.ApplyLabel(ctx, in.repo, in.pr, github.Label{
+		Name:        size.Label,
+		Color:       size.Color,
+		Description: size.Description,
+	}, prsize.Labels())
+	for _, n := range notes {
+		annotate(out, "warning", n)
+	}
+	if err == nil {
+		return statusApplied, nil
+	}
+	var ae *github.APIError
+	if errors.As(err, &ae) && ae.Status == 403 && !ae.RateLimited {
+		return statusSkipped, fmt.Errorf("size label skipped: the token may not write labels (%w). "+
+			"This is expected for pull requests from forks, where GITHUB_TOKEN is read-only; "+
+			"otherwise grant `issues: write` to the job", err)
+	}
+	return statusSkipped, fmt.Errorf("size label skipped: %w", err)
 }
 
 func input(getenv func(string) string, name string) string {
@@ -182,6 +226,7 @@ func readInputs(getenv func(string) string) (*inputs, []string) {
 	in.comment = boolInput(getenv, "comment", true, &problems)
 	in.failOnCommentError = boolInput(getenv, "fail-on-comment-error", false, &problems)
 	in.summary = boolInput(getenv, "write-step-summary", true, &problems)
+	in.sizeLabels = boolInput(getenv, "size-labels", true, &problems)
 	if in.configPath == "" {
 		in.configPath = ".github/pr-code-stats.yml"
 	}
@@ -210,6 +255,16 @@ func readInputs(getenv func(string) string) (*inputs, []string) {
 		if in.apiURL == "" {
 			in.apiURL = "https://api.github.com"
 		}
+		if c, err := github.New(in.apiURL, in.token, in.allowHTTP); err != nil {
+			problems = append(problems, err.Error())
+		} else {
+			in.client = c
+		}
+	}
+	// Labels are on by default. When the comment is disabled, only set up the client when the
+	// run has everything needed to write them; otherwise they are simply reported as skipped.
+	if in.sizeLabels && in.client == nil && in.token != "" && in.pr > 0 &&
+		strings.Contains(in.repo, "/") && in.apiURL != "" {
 		if c, err := github.New(in.apiURL, in.token, in.allowHTTP); err != nil {
 			problems = append(problems, err.Error())
 		} else {
